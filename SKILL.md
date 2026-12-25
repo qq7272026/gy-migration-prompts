@@ -7,24 +7,31 @@ description: 连接光影工坊 2.0 人物迁移工作台（C002）的局域网�
 
 本技能仅负责**读取工作台分镜素材 → 看图看片分析 → 写回逐段 H3 中文提示词草稿**。不提交 ComfyUI GPU 任务、不直接合成视频（由用户在工作台检查后一键提交 C002）。
 
-## 一、调用前提
+## 一、首次配置与调用前提（无需主机磁盘路径）
 
-需要用户提供三项信息（均在工作台顶栏「Harness 局域网接口」获取）：
-- `--server`：工作台局域网地址（例如 `http://192.168.1.100:8773`）
-- `--project`：迁移项目 ID（例如 `mig_xxxxxxxxxx`）
-- `--token`：项目级 Bearer 凭证（`gym_...`，严禁放入 URL 或写入日志）
+本技能全程通过**局域网 HTTP API** 与光影工坊 2.0 通信，**不需要访问或知道主机的本地磁盘路径**。
+
+1. **首次使用保存工作台地址**（写到本机 `scripts/config.json`，不提交进仓库）：
+   - 若用户未提供地址且 `scripts/config.json` 不存在，先向用户询问光影工坊工作台的局域网地址（例如 `http://192.168.1.100:8773`），然后保存：
+     ```bash
+     python -X utf8 "S/scripts/client.py" setup --server "<SERVER>"
+     ```
+2. **每次任务只需项目级 Token**（在工作台顶栏「Harness 局域网接口」生成）：
+   - `--token`：项目级 Bearer 凭证（`gym_...`，严禁放入 URL 或写入日志）
+   - `--server`：已运行过 `setup` 或设置了环境变量 `GY_MIGRATION_SERVER` 时可省略
+   - `--project`：省略时自动通过 `list-projects` 识别该凭证获授权的唯一项目 ID
 
 ## 二、标准执行流程
 
-把下文 `S` 替换为本技能目录，`W` 替换为当前独立临时工作目录。
+把下文 `S` 替换为本技能目录，`W` 替换为当前机器上的独立临时工作目录。
 
 ### 第 1 步 · 拉取待写分镜与原始素材
 ```bash
-# 查看项目待写分镜
-python -X utf8 "S/scripts/client.py" --server "<SERVER>" --token "<TOKEN>" --project "<PROJECT_ID>" list-segments --only-pending
+# 查看项目待写分镜（已 setup 后可省略 --server；单项目凭证可省略 --project）
+python -X utf8 "S/scripts/client.py" --token "<TOKEN>" list-segments --only-pending
 
 # 下载分段视频和原始参考图（若当前模型不支持直接解码视频，请加 --keyframes 6 抽取关键帧）
-python -X utf8 "S/scripts/client.py" --server "<SERVER>" --token "<TOKEN>" --project "<PROJECT_ID>" download --out "W" --only-pending --keyframes 6
+python -X utf8 "S/scripts/client.py" --token "<TOKEN>" download --out "W" --only-pending --keyframes 6
 ```
 
 ### 第 2 步 · 实看参考图并自主判定图型（禁止猜图）

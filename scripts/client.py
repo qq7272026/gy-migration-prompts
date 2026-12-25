@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import urllib.error
 import urllib.parse
@@ -136,13 +137,40 @@ class HarnessMigrationClient:
         return manifest
 
 
+def _config_path() -> Path:
+    return Path(__file__).resolve().parent / "config.json"
+
+
+def _load_saved_server() -> str:
+    env_srv = (os.getenv("GY_MIGRATION_SERVER") or "").strip()
+    if env_srv:
+        return env_srv
+    cfg = _config_path()
+    if cfg.is_file():
+        try:
+            data = json.loads(cfg.read_text(encoding="utf-8"))
+            return str(data.get("server") or "").strip()
+        except Exception:
+            pass
+    return ""
+
+
+def _save_server(server_url: str) -> Path:
+    cfg = _config_path()
+    cfg.write_text(json.dumps({"server": server_url.rstrip("/")}, ensure_ascii=False, indent=2), encoding="utf-8")
+    return cfg
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="光影工坊 2.0 人物迁移工作台 DeepSeek Harness 客户端")
-    parser.add_argument("--server", required=True, help="工作台地址，例如 http://192.168.1.100:8773")
-    parser.add_argument("--token", required=True, help="项目级 Harness Bearer 凭证（不放进 URL）")
-    parser.add_argument("--project", default="", help="迁移项目 ID（如 mig_xxxxxxxxxx）")
+    parser.add_argument("--server", default="", help="工作台地址（省略时自动读取 GY_MIGRATION_SERVER 或本地 config.json）")
+    parser.add_argument("--token", default="", help="项目级 Harness Bearer 凭证（不放进 URL）")
+    parser.add_argument("--project", default="", help="迁移项目 ID（省略时若凭证仅授权 1 个项目则自动识别）")
 
     sub = parser.add_subparsers(dest="cmd", required=True)
+    p_setup = sub.add_parser("setup", help="首次安装后保存默认工作台局域网地址到本地 config.json")
+    p_setup.add_argument("--server", dest="setup_server", required=True, help="例如 http://192.168.1.100:8773")
+
     sub.add_parser("list-projects", help="列出获授权的项目")
 
     p_ls = sub.add_parser("list-segments", help="列出项目分镜清单")
@@ -160,30 +188,47 @@ def main(argv: list[str] | None = None) -> int:
     p_wr.add_argument("--request-id", default="", help="幂等请求 ID")
 
     args = parser.parse_args(argv)
-    client = HarnessMigrationClient(args.server, args.token)
+    if args.cmd == "setup":
+        saved = _save_server(args.setup_server)
+        print(json.dumps({"ok": True, "server": args.setup_server.rstrip("/"), "config": str(saved)}, ensure_ascii=False))
+        return 0
+
+    server = (args.server or _load_saved_server()).strip()
+    if not server:
+        parser.error("未指定工作台地址：请传 --server，或先运行 setup --server <地址> 保存到本地 config.json")
+    if not args.token:
+        parser.error("必须提供 --token（在工作台顶栏「Harness 局域网接口」生成）")
+
+    client = HarnessMigrationClient(server, args.token)
 
     if args.cmd == "list-projects":
         print(json.dumps(client.list_projects(), ensure_ascii=False, indent=2))
         return 0
 
-    if not args.project:
-        parser.error("此命令需要 --project 参数")
+    project_id = args.project.strip()
+    if not project_id:
+        # Auto-discover single authorized project from token
+        projs = client.list_projects().get("projects") or []
+        if len(projs) == 1:
+            project_id = projs[0]["id"]
+        else:
+            parser.error("此命令需要 --project 参数（或使用仅授权单个项目的凭证自动识别）")
 
     if args.cmd == "list-segments":
-        res = client.list_segments(args.project, only_pending=args.only_pending, offset=args.offset, limit=args.limit)
+        res = client.list_segments(project_id, only_pending=args.only_pending, offset=args.offset, limit=args.limit)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
 
     if args.cmd == "download":
-        res = client.download_project_bundle(args.project, Path(args.out), only_pending=args.only_pending, keyframes=args.keyframes)
-        print(json.dumps({"ok": True, "segment_count": len(res.get("segments") or []), "out": args.out}, ensure_ascii=False))
+        res = client.download_project_bundle(project_id, Path(args.out), only_pending=args.only_pending, keyframes=args.keyframes)
+        print(json.dumps({"ok": True, "project_id": project_id, "segment_count": len(res.get("segments") or []), "out": args.out}, ensure_ascii=False))
         return 0
 
     if args.cmd == "write-batch":
         raw = json.loads(Path(args.file).read_text(encoding="utf-8"))
         items = raw["items"] if isinstance(raw, dict) and "items" in raw else raw
         rid = args.request_id or (raw.get("request_id") if isinstance(raw, dict) else "") or None
-        res = client.write_prompts_batch(args.project, items, request_id=rid)
+        res = client.write_prompts_batch(project_id, items, request_id=rid)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
 
