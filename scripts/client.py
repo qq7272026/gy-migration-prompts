@@ -69,11 +69,42 @@ class HarnessMigrationClient:
         _, _, raw = self._request("GET", ep)
         return json.loads(raw.decode("utf-8"))
 
+    @staticmethod
+    def _detect_image_ext(raw: bytes, headers: dict[str, str]) -> str:
+        # 1. Magic bytes first (most reliable)
+        if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+            return ".png"
+        if raw.startswith(b"\xff\xd8\xff"):
+            return ".jpg"
+        if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+            return ".webp"
+        # 2. Fallback to Content-Type header
+        ctype = ""
+        for k, v in headers.items():
+            if k.lower() == "content-type":
+                ctype = v.split(";", 1)[0].strip().lower()
+                break
+        if ctype == "image/png":
+            return ".png"
+        if ctype in ("image/jpeg", "image/jpg"):
+            return ".jpg"
+        if ctype == "image/webp":
+            return ".webp"
+        return ".png"
+
     def download_url(self, url: str, dest: Path, *, byte_range: tuple[int, int] | None = None) -> Path:
         headers = {}
         if byte_range is not None:
             headers["Range"] = f"bytes={byte_range[0]}-{byte_range[1]}"
         _, _, raw = self._request("GET", url, headers=headers)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(raw)
+        return dest
+
+    def download_image(self, url: str, dest_without_ext: Path) -> Path:
+        _, resp_headers, raw = self._request("GET", url)
+        ext = self._detect_image_ext(raw, resp_headers)
+        dest = dest_without_ext.with_suffix(ext)
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(raw)
         return dest
@@ -104,11 +135,12 @@ class HarnessMigrationClient:
         return json.loads(raw.decode("utf-8"))
 
     def download_project_bundle(self, project_id: str, out_dir: Path, *, only_pending: bool = False, keyframes: int = 0) -> dict[str, Any]:
-        """Download segment videos, original-byte reference images, and optional keyframes for analysis."""
+        """Download segment videos, original-byte reference images (with real .png/.jpg/.webp ext),
+        and optional keyframes for analysis."""
         out_dir = Path(out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         manifest = self.list_segments(project_id, only_pending=only_pending)
-        downloaded_refs: set[str] = set()
+        downloaded_refs: dict[str, str] = {}
 
         for seg in manifest.get("segments") or []:
             seg_id = seg["segment_id"]
@@ -118,14 +150,22 @@ class HarnessMigrationClient:
 
             for ref in seg.get("refs") or []:
                 rid = ref["ref_id"]
-                ref_file = out_dir / "refs" / f"slot{ref['slot']}_{rid}.bin"
                 if rid not in downloaded_refs:
-                    self.download_url(ref["url"], ref_file)
-                    downloaded_refs.add(rid)
-                ref["local_image"] = str(ref_file)
+                    saved_ref = self.download_image(ref["url"], out_dir / "refs" / f"slot{ref['slot']}_{rid}")
+                    downloaded_refs[rid] = str(saved_ref)
+                ref["local_image"] = downloaded_refs[rid]
 
             if keyframes > 0:
-                kf_res = self.fetch_keyframes(project_id, seg_id, count=keyframes)
+                seg_fc = int(seg.get("frame_count") or keyframes)
+                req_kf = max(1, min(int(keyframes), seg_fc))
+                try:
+                    kf_res = self.fetch_keyframes(project_id, seg_id, count=req_kf)
+                except RuntimeError:
+                    # Fallback for ultra-short segments on older server versions
+                    if req_kf > 1:
+                        kf_res = self.fetch_keyframes(project_id, seg_id, count=1)
+                    else:
+                        raise
                 local_kfs = []
                 for kf in kf_res.get("keyframes") or []:
                     kf_path = out_dir / "keyframes" / seg_id / kf["file"]
